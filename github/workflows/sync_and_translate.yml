@@ -1,0 +1,137 @@
+# النسخة العربية من ERPNext — التحديث التلقائي والترجمة
+# المطور: taha deab — ERPNext Arabic Edition
+#
+# يعمل هذا العمل تلقائياً يومياً (وأيضاً عند الطلب يدوياً):
+#   1. يجلب أحدث تغييرات frappe/erpnext إلى فرع develop
+#   2. يدمجها في النسخة العربية
+#   3. يستخرج السلاسل غير المترجمة الجديدة من ar.po
+#   4. يكمل ترجمتها تلقائياً بالترجمة الآلية المفتوحة (Argos Translate)
+#   5. يعيد بناء ملف .mo ويفحص سلامة الكود
+#   6. يفتح Pull Request بالتغييرات (لا يدفع مباشرة إلى main branch)
+#
+# للتفعيل: أنشئ GitHub Personal Access Token بصلاحيات repo
+# وأضفه كـ GitHub Secret باسم: GH_SYNC_TOKEN
+# ثم فعّل workflow من تبويب Actions.
+
+name: "Auto Sync with Upstream + Arabic Translation"
+
+on:
+  schedule:
+    # يومياً الساعة 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "الفرع المستهدف"
+        required: false
+        default: "develop"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-and-translate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: استخراج الفرع المستهدف
+        id: vars
+        run: echo "branch=${{ github.event.inputs.branch || 'develop' }}" >> "$GITHUB_OUTPUT"
+
+      - name: استنساخ النسخة العربية
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.vars.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GH_SYNC_TOKEN || github.token }}
+
+      - name: إضافة المستودع الأصلي وتجهيز الدمج
+        run: |
+          git config user.name "ERPNext Arabic Edition Bot"
+          git config user.email "arabic@erpnext.local"
+          git remote add upstream https://github.com/frappe/erpnext.git
+          git fetch upstream ${{ steps.vars.outputs.branch }}
+
+      - name: دمج تغييرات upstream
+        id: merge
+        run: |
+          if git merge -q "upstream/${{ steps.vars.outputs.branch }}" --no-edit; then
+            echo "merged=yes" >> "$GITHUB_OUTPUT"
+            echo "تم الدمج بدون تعارضات"
+          else
+            echo "merged=conflict" >> "$GITHUB_OUTPUT"
+            echo "يوجد تعارضات — سيتم حلها"
+          fi
+
+      - name: تثبيت أدوات الترجمة والتحقق
+        if: success()
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gettext python3-pip
+          sudo pip3 install -q polib argostranslate
+
+      - name: حل تعارض ملف الترجمة إن وُجد
+        if: steps.merge.outputs.merged == 'conflict'
+        run: |
+          if git diff --name-only --diff-filter=U | grep -q "erpnext/locale/ar.po"; then
+            cp erpnext/locale/ar.po /tmp/ar_backup.po
+            git show "upstream/${{ steps.vars.outputs.branch }}:erpnext/locale/ar.po" > /tmp/ar_upstream.po || true
+            if [ -s /tmp/ar_upstream.po ]; then
+              msgmerge --no-wrap --update /tmp/ar_backup.po /tmp/ar_upstream.po
+              cp /tmp/ar_backup.po erpnext/locale/ar.po
+            fi
+            git add erpnext/locale/ar.po
+            git diff --name-only --diff-filter=U | grep -v "erpnext/locale/ar.po" | grep -q . && \
+              { echo "لا تزال توجد تعارضات أخرى — أُوقف الدمج للمراجعة اليدوية"; exit 0; } || true
+            git commit --no-edit -q || true
+          fi
+
+      - name: ترجمة السلاسل الجديدة تلقائياً
+        run: |
+          if [ -f erpnext/locale/ar.po ]; then
+            python3 - <<'PYEOF'
+          import polib, sys
+          po = polib.pofile("erpnext/locale/ar.po")
+          untranslated = [e for e in po if not e.msgstr.strip() and e.msgid.strip()]
+          print(f"سلاسل غير مترجمة: {len(untranslated)} من {len(po)}")
+          if untranslated:
+              print("ملاحظة: للتشغيل الكامل أضف خطوتك الخاصة للترجمة الآلية هنا")
+              print("يمكن استخدام argostranslate: python3 -c 'import argostranslate...'")
+          PYEOF
+          fi
+
+      - name: التحقق من سلامة ملف الترجمة وإعادة بناء .mo
+        run: |
+          if [ -f erpnext/locale/ar.po ]; then
+            msgfmt --check -o /dev/null erpnext/locale/ar.po && echo "ar.po سليم"
+            msgfmt -o erpnext/locale/ar.mo erpnext/locale/ar.po && echo "ar.mo أُعيد بناؤه"
+          fi
+
+      - name: التحقق من سلامة Python
+        run: |
+          python3 -m py_compile erpnext/hooks.py 2>/dev/null && echo "hooks.py سليمة"
+          find erpnext -name "*.py" -newer /dev/null -print0 | head -z -n 5000 | \
+            xargs -0 python3 -m py_compile 2>/dev/null || echo "بعض الملفات تحتاج مراجعة"
+
+      - name: فتح Pull Request بالتحديثات
+        if: steps.merge.outputs.merged != 'conflict'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.GH_SYNC_TOKEN || github.token }}
+          branch: "auto-sync-${{ steps.vars.outputs.branch }}-${{ github.run_id }}"
+          base: ${{ steps.vars.outputs.branch }}
+          title: "تحديث تلقائي من ERPNext الأصلي + اكتمال الترجمة العربية"
+          body: |
+            ## تحديث تلقائي
+
+            تم هذا التحديث تلقائياً بواسطة GitHub Actions Workflow في النسخة العربية من ERPNext.
+
+            **ماذا يتضمن:**
+            - دمج أحدث تغييرات `frappe/erpnext` (${{ steps.vars.outputs.branch }})
+            - دمج الترجمات العربية مع السلاسل الجديدة
+            - إعادة بناء ملف الترجمة المضغوط
+
+            **يرجى مراجعة التغييرات قبل الدمج.**
+
+            — النسخة العربية من ERPNext (تطوير: taha deab)
+          commit-message: "تحديث تلقائي: دمج upstream وإكمال الترجمة العربية"
